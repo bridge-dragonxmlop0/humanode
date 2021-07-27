@@ -3,23 +3,23 @@
 use reqwest::StatusCode;
 use serde::{Deserialize, Serialize};
 
-use crate::{CommonResponse, Error};
+use crate::CommonResponse;
 
 use super::Client;
 
-impl Client {
+impl<RBEI> Client<RBEI>
+where
+    RBEI: crate::response_body_error::Inspector,
+{
     /// Perform the `/3d-db/enroll` call to the server.
-    pub async fn db_enroll(
-        &self,
-        req: DBEnrollRequest<'_>,
-    ) -> Result<DBEnrollResponse, Error<DBEnrollError>> {
+    pub async fn db_enroll(&self, req: Request<'_>) -> Result<Response, crate::Error<Error>> {
         let res = self.build_post("/3d-db/enroll", &req).send().await?;
         match res.status() {
-            StatusCode::OK => Ok(res.json().await?),
-            StatusCode::BAD_REQUEST => {
-                Err(Error::Call(DBEnrollError::BadRequest(res.json().await?)))
-            }
-            _ => Err(Error::Call(DBEnrollError::Unknown(res.text().await?))),
+            StatusCode::OK => Ok(self.parse_json(res).await?),
+            StatusCode::BAD_REQUEST => Err(crate::Error::Call(Error::BadRequest(
+                self.parse_json(res).await?,
+            ))),
+            _ => Err(crate::Error::Call(Error::Unknown(res.text().await?))),
         }
     }
 }
@@ -27,7 +27,7 @@ impl Client {
 /// Input data for the `/3d-db/enroll` request.
 #[derive(Debug, Serialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
-pub struct DBEnrollRequest<'a> {
+pub struct Request<'a> {
     /// The ID of the pre-enrolled FaceMap to use.
     #[serde(rename = "externalDatabaseRefID")]
     pub external_database_ref_id: &'a str,
@@ -38,13 +38,10 @@ pub struct DBEnrollRequest<'a> {
 /// The response from `/3d-db/enroll`.
 #[derive(Debug, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
-pub struct DBEnrollResponse {
+pub struct Response {
     /// Common response portion.
     #[serde(flatten)]
     pub common: CommonResponse,
-    /// The external database ID that was used.
-    #[serde(rename = "externalDatabaseRefID")]
-    pub external_database_ref_id: String,
     /// Whether the request had any errors during the execution.
     pub error: bool,
     /// Whether the request was successful.
@@ -52,24 +49,24 @@ pub struct DBEnrollResponse {
 }
 
 /// The `/3d-db/enroll`-specific error kind.
-#[derive(Error, Debug, PartialEq)]
-pub enum DBEnrollError {
+#[derive(thiserror::Error, Debug, PartialEq)]
+pub enum Error {
     /// The face scan or public key were already enrolled.
     #[error("already enrolled")]
     AlreadyEnrolled,
     /// Bad request error occured.
     #[error("bad request: {0}")]
-    BadRequest(DBEnrollErrorBadRequest),
+    BadRequest(ErrorBadRequest),
     /// Some other error occured.
     #[error("unknown error: {0}")]
     Unknown(String),
 }
 
 /// The error kind for the `/3d-db/enroll`-specific 400 response.
-#[derive(Error, Debug, Deserialize, PartialEq)]
+#[derive(thiserror::Error, Debug, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 #[error("bad request: {error_message}")]
-pub struct DBEnrollErrorBadRequest {
+pub struct ErrorBadRequest {
     /// Whether the request had any errors during the execution.
     /// Expected to always be `true` in this context.
     pub error: bool,
@@ -84,6 +81,8 @@ pub struct DBEnrollErrorBadRequest {
 mod tests {
     use wiremock::{matchers, Mock, MockServer, ResponseTemplate};
 
+    use crate::tests::test_client;
+
     use super::*;
 
     #[test]
@@ -93,7 +92,7 @@ mod tests {
             "groupName": ""
         });
 
-        let actual_request = serde_json::to_value(&DBEnrollRequest {
+        let actual_request = serde_json::to_value(&Request {
             external_database_ref_id: "my_test_id",
             group_name: "",
         })
@@ -105,35 +104,33 @@ mod tests {
     #[test]
     fn response_deserialization() {
         let sample_response = serde_json::json!({
-            "additionalSessionData": {
-                "isAdditionalDataPartiallyIncomplete": true
-            },
+            "success": true,
+            "wasProcessed": true,
             "callData": {
-                "tid": "4uJgQnnkRAW-d737c7a4-ff7e-11ea-8db5-0232fd4aba88",
+                "tid": "f1f5da70-b23b-44e8-a24e-c0e8c77b5c56",
                 "path": "/3d-db/enroll",
-                "date": "Sep 25, 2020 22:31:22 PM",
-                "epochSecond": 1601073082,
+                "date": "Jul 26, 2021 3:49:24 PM",
+                "epochSecond": 1627314564,
                 "requestMethod": "POST"
             },
+            "additionalSessionData": { "isAdditionalDataPartiallyIncomplete": true },
             "error": false,
-            "externalDatabaseRefID": "test_external_dbref_id",
             "serverInfo": {
-                "version": "9.0.0",
+                "version": "9.3.0",
+                "type": "Standard",
                 "mode": "Development Only",
                 "notice": "You should only be reading this if you are in server-side code.  Please make sure you do not allow the FaceTec Server to be called from the public internet."
-            },
-            "success": true
+            }
         });
 
-        let response: DBEnrollResponse = serde_json::from_value(sample_response).unwrap();
+        let response: Response = serde_json::from_value(sample_response).unwrap();
         assert_matches!(
             response,
-            DBEnrollResponse {
-                external_database_ref_id,
+            Response {
                 error: false,
                 success: true,
                 ..
-            } if external_database_ref_id == "test_external_dbref_id"
+            }
         )
     }
     #[test]
@@ -144,10 +141,10 @@ mod tests {
             "success": false
         });
 
-        let response: DBEnrollErrorBadRequest = serde_json::from_value(sample_response).unwrap();
+        let response: ErrorBadRequest = serde_json::from_value(sample_response).unwrap();
         assert_eq!(
             response,
-            DBEnrollErrorBadRequest {
+            ErrorBadRequest {
                 error: true,
                 success: false,
                 error_message: "No entry found in the database.".to_owned(),
@@ -159,33 +156,31 @@ mod tests {
     async fn mock_success() {
         let mock_server = MockServer::start().await;
 
-        let sample_request = DBEnrollRequest {
+        let sample_request = Request {
             external_database_ref_id: "my_test_id",
             group_name: "",
         };
         let sample_response = serde_json::json!({
-            "additionalSessionData": {
-                "isAdditionalDataPartiallyIncomplete": true
-            },
+            "success": true,
+            "wasProcessed": true,
             "callData": {
-                "tid": "4uJgQnnkRAW-d737c7a4-ff7e-11ea-8db5-0232fd4aba88",
+                "tid": "f1f5da70-b23b-44e8-a24e-c0e8c77b5c56",
                 "path": "/3d-db/enroll",
-                "date": "Sep 25, 2020 22:31:22 PM",
-                "epochSecond": 1601073082,
+                "date": "Jul 26, 2021 3:49:24 PM",
+                "epochSecond": 1627314564,
                 "requestMethod": "POST"
             },
+            "additionalSessionData": { "isAdditionalDataPartiallyIncomplete": true },
             "error": false,
-            "externalDatabaseRefID": "test_external_dbref_id",
             "serverInfo": {
-                "version": "9.0.0",
+                "version": "9.3.0",
+                "type": "Standard",
                 "mode": "Development Only",
                 "notice": "You should only be reading this if you are in server-side code.  Please make sure you do not allow the FaceTec Server to be called from the public internet."
-            },
-            "success": true
+            }
         });
 
-        let expected_response: DBEnrollResponse =
-            serde_json::from_value(sample_response.clone()).unwrap();
+        let expected_response: Response = serde_json::from_value(sample_response.clone()).unwrap();
 
         Mock::given(matchers::method("POST"))
             .and(matchers::path("/3d-db/enroll"))
@@ -194,11 +189,7 @@ mod tests {
             .mount(&mock_server)
             .await;
 
-        let client = Client {
-            base_url: mock_server.uri(),
-            reqwest: reqwest::Client::new(),
-            device_key_identifier: "my device key identifier".into(),
-        };
+        let client = test_client(mock_server.uri());
 
         let actual_response = client.db_enroll(sample_request).await.unwrap();
         assert_eq!(actual_response, expected_response);
@@ -208,7 +199,7 @@ mod tests {
     async fn mock_error_unknown() {
         let mock_server = MockServer::start().await;
 
-        let sample_request = DBEnrollRequest {
+        let sample_request = Request {
             external_database_ref_id: "my_test_id",
             group_name: "",
         };
@@ -221,16 +212,12 @@ mod tests {
             .mount(&mock_server)
             .await;
 
-        let client = Client {
-            base_url: mock_server.uri(),
-            reqwest: reqwest::Client::new(),
-            device_key_identifier: "my device key identifier".into(),
-        };
+        let client = test_client(mock_server.uri());
 
         let actual_error = client.db_enroll(sample_request).await.unwrap_err();
         assert_matches!(
             actual_error,
-            Error::Call(DBEnrollError::Unknown(error_text)) if error_text == sample_response
+            crate::Error::Call(Error::Unknown(error_text)) if error_text == sample_response
         );
     }
 
@@ -238,7 +225,7 @@ mod tests {
     async fn mock_error_bad_request() {
         let mock_server = MockServer::start().await;
 
-        let sample_request = DBEnrollRequest {
+        let sample_request = Request {
             external_database_ref_id: "my_test_id",
             group_name: "",
         };
@@ -248,7 +235,7 @@ mod tests {
             "success": false
         });
 
-        let expected_error: DBEnrollErrorBadRequest =
+        let expected_error: ErrorBadRequest =
             serde_json::from_value(sample_response.clone()).unwrap();
 
         Mock::given(matchers::method("POST"))
@@ -258,16 +245,12 @@ mod tests {
             .mount(&mock_server)
             .await;
 
-        let client = Client {
-            base_url: mock_server.uri(),
-            reqwest: reqwest::Client::new(),
-            device_key_identifier: "my device key identifier".into(),
-        };
+        let client = test_client(mock_server.uri());
 
         let actual_error = client.db_enroll(sample_request).await.unwrap_err();
         assert_matches!(
             actual_error,
-            Error::Call(DBEnrollError::BadRequest(err)) if err == expected_error
+            crate::Error::Call(Error::BadRequest(err)) if err == expected_error
         );
     }
 }
